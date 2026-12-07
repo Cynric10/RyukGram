@@ -41,11 +41,6 @@ on:
                 default: ""
                 required: false
                 type: string
-            upload_artifact:
-                description: "Upload the built IPA"
-                default: true
-                required: false
-                type: boolean
 
 concurrency:
     group: ${{ github.workflow }}-${{ github.ref }}
@@ -59,9 +54,15 @@ jobs:
         name: Build RyukGram from Release
         runs-on: macos-latest
         permissions:
-            contents: read
+            contents: write # nötig für den privaten Draft-Release im Fork
 
         steps:
+            # IPA-Link aus dem Event lesen und im öffentlichen Log ausblenden
+            - name: Mask IPA link in logs
+              run: |
+                url="$(jq -r '.inputs.decrypted_instagram_url // empty' "$GITHUB_EVENT_PATH")"
+                if [ -n "$url" ]; then echo "::add-mask::$url"; fi
+
             - name: Validate selection
               env:
                 DUP_ID: ${{ inputs.dup_bundle_id }}
@@ -185,7 +186,15 @@ jobs:
                 Instagram_URL: ${{ inputs.decrypted_instagram_url }}
               run: |
                 set -euo pipefail
-                wget "$Instagram_URL" --no-verbose -O packages/com.burbn.instagram.ipa
+                # still laden, sonst landet der aufgelöste Download-Link im öffentlichen Log
+                if ! curl -fsSL --retry 3 -o packages/com.burbn.instagram.ipa "$Instagram_URL" 2>/dev/null; then
+                  echo "::error::Download der IPA fehlgeschlagen (Link abgelaufen oder kein Direktlink?)"
+                  exit 1
+                fi
+                if [ "$(file -b --mime-type packages/com.burbn.instagram.ipa)" != "application/zip" ]; then
+                  echo "::error::Keine gültige IPA (kein Direktlink oder HTML-Seite geladen)"
+                  exit 1
+                fi
 
                 # The IPA is user-supplied, so its version can differ from the deb's.
                 PLIST="$(unzip -Z1 packages/com.burbn.instagram.ipa 'Payload/*.app/Info.plist' 2>/dev/null | awk -F/ 'NF==3' | head -1 || true)"
@@ -283,18 +292,14 @@ jobs:
                 mv packages/RyukGram-noplugins.ipa "packages/${OUT}"
                 ls -la packages
 
-            - name: Upload sideload IPA artifact
-              if: ${{ inputs.upload_artifact && inputs.build_sideload }}
-              uses: actions/upload-artifact@v7
+            # Kein Actions-Artifact: in öffentlichen Repos kann jeder eingeloggte GitHub-User Artifacts laden.
+            # Die IPA landet ausschließlich als Draft-Release (nur mit Schreibrechten sichtbar).
+            - name: Create private draft release
+              uses: softprops/action-gh-release@v3
               with:
-                name: RyukGram_sideload_v${{ steps.tag.outputs.version }}_IG${{ env.IG_VER }}
-                path: packages/RyukGram_sideload_v*.ipa
-                if-no-files-found: error
-
-            - name: Upload no-plugins IPA artifact
-              if: ${{ inputs.upload_artifact && inputs.build_noplugins }}
-              uses: actions/upload-artifact@v7
-              with:
-                name: RyukGram_noplugins_v${{ steps.tag.outputs.version }}_IG${{ env.IG_VER }}
-                path: packages/RyukGram_noplugins*.ipa
-                if-no-files-found: error
+                tag_name: ryukgram-v${{ steps.tag.outputs.version }}-IG${{ env.IG_VER }}-${{ github.run_number }}
+                name: RyukGram v${{ steps.tag.outputs.version }} - Instagram ${{ env.IG_VER }}
+                body: "Privater Draft. Nicht veröffentlichen, sonst ist die IPA öffentlich."
+                files: packages/RyukGram_*.ipa
+                fail_on_unmatched_files: true
+                draft: true
