@@ -1,11 +1,18 @@
 name: Build sideloaded IPA from Release Assets
 
+# Runner: standardmäßig ubuntu-latest (keine macOS-Warteschlange), macOS als Fallback wählbar.
+#
+# Privatsphäre (öffentlicher Fork): Basis-IPA kommt bevorzugt aus einem PRIVATEN
+# Draft-Release dieses Forks (Input "ipa" = Tag, Titel oder Asset-Name, Standard
+# "base-instagram") und wird mit dem Repo-Token geladen. Ein direkter Link geht auch
+# und wird im Log maskiert. Ergebnis nur als Draft-Release, nie als Artifact.
+
 on:
     workflow_dispatch:
         inputs:
-            decrypted_instagram_url:
-                description: "Decrypted Instagram IPA — direct URL"
-                default: ""
+            ipa:
+                description: "Basis-IPA: Tag, Titel oder Asset-Name eines privaten Draft-Releases im Fork ODER direkter Link"
+                default: "base-instagram"
                 required: true
                 type: string
             target:
@@ -36,6 +43,15 @@ on:
                 default: ""
                 required: false
                 type: string
+            runner:
+                description: "Runner (Linux = keine Wartezeit; macOS nur als Fallback)"
+                default: "ubuntu-latest"
+                required: false
+                type: choice
+                options:
+                    - "ubuntu-latest"
+                    - "macos-latest"
+                    - "macos-15-intel"
             release_tag:
                 description: "Release tag (blank = latest)"
                 default: ""
@@ -52,7 +68,7 @@ env:
 jobs:
     build:
         name: Build RyukGram from Release
-        runs-on: macos-latest
+        runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
         permissions:
             contents: write # nötig für den privaten Draft-Release im Fork
 
@@ -60,8 +76,8 @@ jobs:
             # IPA-Link aus dem Event lesen und im öffentlichen Log ausblenden
             - name: Mask IPA link in logs
               run: |
-                url="$(jq -r '.inputs.decrypted_instagram_url // empty' "$GITHUB_EVENT_PATH")"
-                if [ -n "$url" ]; then echo "::add-mask::$url"; fi
+                src="$(jq -r '.inputs.ipa // empty' "$GITHUB_EVENT_PATH")"
+                case "$src" in http://*|https://*) echo "::add-mask::$src" ;; esac
 
             - name: Validate selection
               env:
@@ -80,16 +96,44 @@ jobs:
             - name: Checkout
               uses: actions/checkout@v7
 
+            # Läuft auf Linux (Standard) und macOS (Fallback). dpkg-deb, zip, unzip,
+            # file und python3 sind auf ubuntu-latest schon vorhanden.
             - name: Install Dependencies
-              run: brew install dpkg
+              run: |
+                set -euo pipefail
+                mkdir -p "$HOME/.local/bin"
+                echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+                if [ "$RUNNER_OS" = "macOS" ]; then
+                  brew install dpkg
+                  # install_name_tool kommt mit Xcode
+                else
+                  # Linux: ldid (für cyan) und install_name_tool aus LLVM
+                  curl -fsSL -o "$HOME/.local/bin/ldid" \
+                    "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64"
+                  chmod +x "$HOME/.local/bin/ldid"
+                  INT="$(command -v llvm-install-name-tool || ls /usr/lib/llvm-*/bin/llvm-install-name-tool 2>/dev/null | sort -V | tail -1 || true)"
+                  if [ -z "$INT" ]; then
+                    sudo apt-get update -qq && sudo apt-get install -y -qq llvm >/dev/null
+                    INT="$(command -v llvm-install-name-tool || ls /usr/lib/llvm-*/bin/llvm-install-name-tool | sort -V | tail -1)"
+                  fi
+                  ln -sf "$INT" "$HOME/.local/bin/install_name_tool"
+                fi
 
             - name: Install IPA tooling (cyan + ipapatch)
               run: |
-                pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
-                mkdir -p "$HOME/.local/bin"
-                curl -fLo "$HOME/.local/bin/ipapatch" https://github.com/asdfzxcvbn/ipapatch/releases/download/v2.1.3/ipapatch.macos-arm64
+                set -euo pipefail
+                if [ "$RUNNER_OS" = "macOS" ]; then
+                  pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+                  OS="macos"
+                else
+                  # Ubuntu 24.04 erlaubt kein systemweites pip install -> pipx
+                  pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+                  OS="linux"
+                fi
+                ARCH="arm64"; [ "$(uname -m)" = "x86_64" ] && ARCH="amd64"
+                curl -fLo "$HOME/.local/bin/ipapatch" "https://github.com/asdfzxcvbn/ipapatch/releases/download/v2.1.3/ipapatch.${OS}-${ARCH}"
                 chmod +x "$HOME/.local/bin/ipapatch"
-                echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+                command -v cyan ipapatch install_name_tool
 
             - name: Resolve release tag
               id: tag
@@ -183,15 +227,44 @@ jobs:
 
             - name: Prepare Instagram IPA
               env:
-                Instagram_URL: ${{ inputs.decrypted_instagram_url }}
+                IPA_SRC: ${{ inputs.ipa }}
+                GH_TOKEN: ${{ github.token }}
+                REPO: ${{ github.repository }}
               run: |
                 set -euo pipefail
-                # still laden, sonst landet der aufgelöste Download-Link im öffentlichen Log
-                if ! curl -fsSL --retry 3 -o packages/com.burbn.instagram.ipa "$Instagram_URL" 2>/dev/null; then
-                  echo "::error::Download der IPA fehlgeschlagen (Link abgelaufen oder kein Direktlink?)"
-                  exit 1
-                fi
-                if [ "$(file -b --mime-type packages/com.burbn.instagram.ipa)" != "application/zip" ]; then
+                case "$IPA_SRC" in
+                  http://*|https://*)
+                    # still laden, sonst landet der aufgelöste Download-Link im öffentlichen Log
+                    if ! curl -fsSL --retry 3 -o packages/com.burbn.instagram.ipa "$IPA_SRC" 2>/dev/null; then
+                      echo "::error::Download der IPA fehlgeschlagen (Link abgelaufen oder kein Direktlink?)"
+                      exit 1
+                    fi
+                    ;;
+                  *)
+                    # Privater Draft-Release im Fork: Treffer über Tag, Titel oder Asset-Dateinamen
+                    sel="select(.tag_name==\$s or .name==\$s or any(.assets[]; .name==\$s))"
+                    gh api "repos/$REPO/releases?per_page=100" > releases.json
+                    asset_id="$(jq -r --arg s "$IPA_SRC" "[.[] | $sel | .assets[] | select(.name|endswith(\".ipa\"))][0].id // empty" releases.json)"
+                    draft="$(jq -r --arg s "$IPA_SRC" "[.[] | $sel][0].draft" releases.json)"
+                    rm -f releases.json
+                    if [ -z "$asset_id" ]; then
+                      echo "::error::Kein Release mit Tag/Titel/Asset '$IPA_SRC' und .ipa-Asset gefunden."
+                      exit 1
+                    fi
+                    if [ "$draft" != "true" ]; then
+                      echo "::warning::Release '$IPA_SRC' ist KEIN Draft, die Basis-IPA ist damit öffentlich!"
+                    fi
+                    # Asset-API mit Token; Redirect-Ziel wird nicht geloggt
+                    if ! curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+                         -o packages/com.burbn.instagram.ipa "https://api.github.com/repos/$REPO/releases/assets/$asset_id" 2>/dev/null; then
+                      echo "::error::Download des Release-Assets fehlgeschlagen."
+                      exit 1
+                    fi
+                    ;;
+                esac
+                echo "IPA geladen: $(du -h packages/com.burbn.instagram.ipa | cut -f1)"
+                ftype="$(file -b --mime-type packages/com.burbn.instagram.ipa)"
+                if [ "$ftype" != "application/zip" ] && [ "$ftype" != "application/x-ios-app" ]; then
                   echo "::error::Keine gültige IPA (kein Direktlink oder HTML-Seite geladen)"
                   exit 1
                 fi
@@ -202,8 +275,8 @@ jobs:
                 if [ -n "$PLIST" ]; then
                   STAGE="$(mktemp -d)"
                   unzip -qo -j packages/com.burbn.instagram.ipa "$PLIST" -d "$STAGE"
-                  IPA_VER="$(plutil -extract CFBundleShortVersionString raw -o - "$STAGE/Info.plist" 2>/dev/null || true)"
-                  [ -n "$IPA_VER" ] || IPA_VER="$(plutil -extract CFBundleVersion raw -o - "$STAGE/Info.plist" 2>/dev/null || true)"
+                  # plistlib statt plutil, damit es auch auf Linux läuft (binäre + XML-Plists)
+                  IPA_VER="$(python3 -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); print(d.get("CFBundleShortVersionString") or d.get("CFBundleVersion") or "")' "$STAGE/Info.plist" 2>/dev/null || true)"
                   rm -rf "$STAGE"
                 fi
                 if [ -n "$IPA_VER" ]; then
