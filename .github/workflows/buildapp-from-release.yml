@@ -1,11 +1,16 @@
 name: Build sideloaded IPA from Release Assets
 
+# Privatsphäre (öffentlicher Fork): Basis-IPA kommt bevorzugt aus einem PRIVATEN
+# Draft-Release dieses Forks (Input "ipa" = Tag, Titel oder Asset-Name, Standard
+# "base-instagram") und wird mit dem Repo-Token geladen. Ein direkter Link geht auch
+# und wird im Log maskiert. Ergebnis nur als Draft-Release, nie als Artifact.
+
 on:
     workflow_dispatch:
         inputs:
-            decrypted_instagram_url:
-                description: "Decrypted Instagram IPA — direct URL"
-                default: ""
+            ipa:
+                description: "Basis-IPA: Tag, Titel oder Asset-Name eines privaten Draft-Releases im Fork ODER direkter Link"
+                default: "base-instagram"
                 required: true
                 type: string
             target:
@@ -60,8 +65,8 @@ jobs:
             # IPA-Link aus dem Event lesen und im öffentlichen Log ausblenden
             - name: Mask IPA link in logs
               run: |
-                url="$(jq -r '.inputs.decrypted_instagram_url // empty' "$GITHUB_EVENT_PATH")"
-                if [ -n "$url" ]; then echo "::add-mask::$url"; fi
+                src="$(jq -r '.inputs.ipa // empty' "$GITHUB_EVENT_PATH")"
+                case "$src" in http://*|https://*) echo "::add-mask::$src" ;; esac
 
             - name: Validate selection
               env:
@@ -183,15 +188,44 @@ jobs:
 
             - name: Prepare Instagram IPA
               env:
-                Instagram_URL: ${{ inputs.decrypted_instagram_url }}
+                IPA_SRC: ${{ inputs.ipa }}
+                GH_TOKEN: ${{ github.token }}
+                REPO: ${{ github.repository }}
               run: |
                 set -euo pipefail
-                # still laden, sonst landet der aufgelöste Download-Link im öffentlichen Log
-                if ! curl -fsSL --retry 3 -o packages/com.burbn.instagram.ipa "$Instagram_URL" 2>/dev/null; then
-                  echo "::error::Download der IPA fehlgeschlagen (Link abgelaufen oder kein Direktlink?)"
-                  exit 1
-                fi
-                if [ "$(file -b --mime-type packages/com.burbn.instagram.ipa)" != "application/zip" ]; then
+                case "$IPA_SRC" in
+                  http://*|https://*)
+                    # still laden, sonst landet der aufgelöste Download-Link im öffentlichen Log
+                    if ! curl -fsSL --retry 3 -o packages/com.burbn.instagram.ipa "$IPA_SRC" 2>/dev/null; then
+                      echo "::error::Download der IPA fehlgeschlagen (Link abgelaufen oder kein Direktlink?)"
+                      exit 1
+                    fi
+                    ;;
+                  *)
+                    # Privater Draft-Release im Fork: Treffer über Tag, Titel oder Asset-Dateinamen
+                    sel="select(.tag_name==\$s or .name==\$s or any(.assets[]; .name==\$s))"
+                    gh api "repos/$REPO/releases?per_page=100" > releases.json
+                    asset_id="$(jq -r --arg s "$IPA_SRC" "[.[] | $sel | .assets[] | select(.name|endswith(\".ipa\"))][0].id // empty" releases.json)"
+                    draft="$(jq -r --arg s "$IPA_SRC" "[.[] | $sel][0].draft" releases.json)"
+                    rm -f releases.json
+                    if [ -z "$asset_id" ]; then
+                      echo "::error::Kein Release mit Tag/Titel/Asset '$IPA_SRC' und .ipa-Asset gefunden."
+                      exit 1
+                    fi
+                    if [ "$draft" != "true" ]; then
+                      echo "::warning::Release '$IPA_SRC' ist KEIN Draft, die Basis-IPA ist damit öffentlich!"
+                    fi
+                    # Asset-API mit Token; Redirect-Ziel wird nicht geloggt
+                    if ! curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+                         -o packages/com.burbn.instagram.ipa "https://api.github.com/repos/$REPO/releases/assets/$asset_id" 2>/dev/null; then
+                      echo "::error::Download des Release-Assets fehlgeschlagen."
+                      exit 1
+                    fi
+                    ;;
+                esac
+                echo "IPA geladen: $(du -h packages/com.burbn.instagram.ipa | cut -f1)"
+                ftype="$(file -b --mime-type packages/com.burbn.instagram.ipa)"
+                if [ "$ftype" != "application/zip" ] && [ "$ftype" != "application/x-ios-app" ]; then
                   echo "::error::Keine gültige IPA (kein Direktlink oder HTML-Seite geladen)"
                   exit 1
                 fi
