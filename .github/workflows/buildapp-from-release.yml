@@ -41,6 +41,14 @@ on:
                 default: ""
                 required: false
                 type: string
+            runner:
+                description: "Runner (Intel als Ausweich, wenn macOS-arm64 keine Kapazität hat)"
+                default: "macos-latest"
+                required: false
+                type: choice
+                options:
+                    - "macos-latest"
+                    - "macos-15-intel"
             release_tag:
                 description: "Release tag (blank = latest)"
                 default: ""
@@ -57,7 +65,7 @@ env:
 jobs:
     build:
         name: Build RyukGram from Release
-        runs-on: macos-latest
+        runs-on: ${{ inputs.runner || 'macos-latest' }}
         permissions:
             contents: write # nötig für den privaten Draft-Release im Fork
 
@@ -92,7 +100,8 @@ jobs:
               run: |
                 pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
                 mkdir -p "$HOME/.local/bin"
-                curl -fLo "$HOME/.local/bin/ipapatch" https://github.com/asdfzxcvbn/ipapatch/releases/download/v2.1.3/ipapatch.macos-arm64
+                ARCH="arm64"; [ "$(uname -m)" = "x86_64" ] && ARCH="amd64"
+                curl -fLo "$HOME/.local/bin/ipapatch" "https://github.com/asdfzxcvbn/ipapatch/releases/download/v2.1.3/ipapatch.macos-${ARCH}"
                 chmod +x "$HOME/.local/bin/ipapatch"
                 echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
